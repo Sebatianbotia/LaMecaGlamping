@@ -46,24 +46,43 @@ const INITIAL_FORM = {
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+function parseLocalDate(date) {
+  if (date instanceof Date) return date;
+  if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return new Date(date + 'T12:00:00');
+  }
+  return new Date(date);
+}
+
+function toLocalDateStr(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 function isWeekend(date) {
-  const d = new Date(date);
+  const d = parseLocalDate(date);
   const day = d.getDay(); // 0=Sun, 6=Sat
   return day === 0 || day === 5 || day === 6; // Fri-Sun as "weekend" nights
 }
 
+function isHolidaySeason(date) {
+  const d = parseLocalDate(date);
+  const month = d.getMonth() + 1;
+  const day = d.getDate();
+  return (month === 12 && day >= 24) || (month === 1 && day <= 6);
+}
+
 function isWeekdayNight(date) {
-  return !isWeekend(date);
+  return !isWeekend(date) && !isHolidaySeason(date);
 }
 
 function priceForNight(checkInDate) {
   // Price is determined by the check-in night date
-  return isWeekend(checkInDate) ? BASE_WEEKEND : BASE_WEEKDAY;
+  return isWeekdayNight(checkInDate) ? BASE_WEEKDAY : BASE_WEEKEND;
 }
 
 function getNightsBetween(checkin, checkout) {
-  const start = new Date(checkin);
-  const end = new Date(checkout);
+  const start = parseLocalDate(checkin);
+  const end = parseLocalDate(checkout);
   const nights = [];
   const cur = new Date(start);
   while (cur < end) {
@@ -99,29 +118,36 @@ function calcPricing(checkin, checkout, personas) {
 
   let weekdayNights = 0;
   let weekendNights = 0;
+  let holidayNights = 0;
   let weekdayTotal = 0;
   let weekendTotal = 0;
+  let holidayTotal = 0;
 
   nights.forEach((night) => {
-    const nightStr = night.toISOString().split('T')[0];
+    const nightStr = toLocalDateStr(night);
     if (isWeekdayNight(nightStr)) {
       weekdayNights++;
       weekdayTotal += BASE_WEEKDAY;
+    } else if (!isWeekend(nightStr) && isHolidaySeason(nightStr)) {
+      holidayNights++;
+      holidayTotal += BASE_WEEKEND;
     } else {
       weekendNights++;
       weekendTotal += BASE_WEEKEND;
     }
   });
 
-  const baseTotal = weekdayTotal + weekendTotal;
+  const baseTotal = weekdayTotal + weekendTotal + holidayTotal;
   const grandTotal = baseTotal + extraPersonTotal;
 
   return {
     nights: nights.length,
     weekdayNights,
     weekendNights,
+    holidayNights,
     weekdayTotal,
     weekendTotal,
+    holidayTotal,
     baseTotal,
     extraPersons,
     extraPersonTotal,
@@ -153,6 +179,9 @@ function buildWhatsAppMsg(form, checkin, checkout, pricing) {
 
   if (pricing.weekdayNights > 0) {
     lines.push(`• ${pricing.weekdayNights} noche${pricing.weekdayNights > 1 ? 's' : ''} entre semana (Lun–Jue): ${formatCOP(BASE_WEEKDAY)} × ${pricing.weekdayNights} = ${formatCOP(pricing.weekdayTotal)}`);
+  }
+  if (pricing.holidayNights > 0) {
+    lines.push(`• ${pricing.holidayNights} noche${pricing.holidayNights > 1 ? 's' : ''} temporada alta (24 dic – 6 ene): ${formatCOP(BASE_WEEKEND)} × ${pricing.holidayNights} = ${formatCOP(pricing.holidayTotal)}`);
   }
   if (pricing.weekendNights > 0) {
     lines.push(`• ${pricing.weekendNights} noche${pricing.weekendNights > 1 ? 's' : ''} fin de semana (Vie–Dom): ${formatCOP(BASE_WEEKEND)} × ${pricing.weekendNights} = ${formatCOP(pricing.weekendTotal)}`);
@@ -241,11 +270,11 @@ function MiniCalendar({ checkin, checkout, onCheckin, onCheckout }) {
     }
 
     const isHoverEnd = ds === hoveredDate && selecting === 'checkout' && checkin;
-    const wd = isWeekend(ds);
+    const hasDiscount = isWeekdayNight(ds);
 
     let cls = 'cal-day';
     if (isPast) cls += ' cal-day--past';
-    else cls += wd ? ' cal-day--weekend' : ' cal-day--weekday';
+    else cls += hasDiscount ? ' cal-day--weekday' : ' cal-day--weekend';
     if (isCheckin) cls += ' cal-day--checkin';
     if (isCheckout) cls += ' cal-day--checkout';
     if (inRange) cls += ' cal-day--in-range';
@@ -314,6 +343,12 @@ function PriceBreakdown({ pricing, checkin, checkout }) {
           <div className="price-breakdown-row">
             <span>{pricing.weekdayNights} noche{pricing.weekdayNights > 1 ? 's' : ''} entre semana</span>
             <span>{formatCOP(pricing.weekdayTotal)}</span>
+          </div>
+        )}
+        {pricing.holidayNights > 0 && (
+          <div className="price-breakdown-row">
+            <span>{pricing.holidayNights} noche{pricing.holidayNights > 1 ? 's' : ''} temporada alta (24 dic – 6 ene)</span>
+            <span>{formatCOP(pricing.holidayTotal)}</span>
           </div>
         )}
         {pricing.weekendNights > 0 && (
@@ -485,7 +520,7 @@ const GlampingModal = ({ glamping, onClose }) => {
               <div className="acc-pricing-info">
                 <div className="acc-pricing-info-row">
                   <span className="acc-pricing-dot acc-pricing-dot--weekday" />
-                  <span>Entre semana (Lun–Jue): <strong>{formatCOP(BASE_WEEKDAY)}</strong> / noche</span>
+                  <span>Entre semana (Lun–Jue): <strong>{formatCOP(BASE_WEEKDAY)}</strong> / noche (no aplica 24 dic – 6 ene)</span>
                 </div>
                 <div className="acc-pricing-info-row">
                   <span className="acc-pricing-dot acc-pricing-dot--weekend" />
@@ -672,9 +707,10 @@ const AccommodationSection = () => {
 
   // Today's pricing for display on the card
   const today = new Date();
-  const todayStr = today.toISOString().split('T')[0];
-  const todayIsWeekend = isWeekend(todayStr);
-  const displayPrice = todayIsWeekend ? BASE_WEEKEND : BASE_WEEKDAY;
+  const todayStr = toLocalDateStr(today);
+  const todayIsHoliday = isHolidaySeason(todayStr);
+  const todayHasDiscount = isWeekdayNight(todayStr);
+  const displayPrice = todayHasDiscount ? BASE_WEEKDAY : BASE_WEEKEND;
 
   const glamping = GLAMPINGS[0];
 
@@ -763,12 +799,14 @@ const AccommodationSection = () => {
                       <span className="weekday-discount-sub">
                         Lun–Jue&nbsp;<strong>{formatCOP(BASE_WEEKDAY)}</strong>
                         &nbsp;·&nbsp;Vie–Dom&nbsp;<strong>{formatCOP(BASE_WEEKEND)}</strong>
-                        &nbsp;/ noche
+                        &nbsp;/ noche · No aplica 24 dic – 6 ene
                       </span>
                     </div>
-                    {todayIsWeekend
-                      ? <span className="weekday-discount-badge weekday-discount-badge--inactive">Fin de semana</span>
-                      : <span className="weekday-discount-badge weekday-discount-badge--active">ACTIVO HOY</span>
+                    {todayHasDiscount
+                      ? <span className="weekday-discount-badge weekday-discount-badge--active">ACTIVO HOY</span>
+                      : <span className="weekday-discount-badge weekday-discount-badge--inactive">
+                          {todayIsHoliday ? 'Temporada alta' : 'Fin de semana'}
+                        </span>
                     }
                   </div>
 
@@ -784,15 +822,19 @@ const AccommodationSection = () => {
 
                   <div className="glamping-hero-footer">
                     <div className="glamping-price-block">
-                      {!todayIsWeekend && (
+                      {todayHasDiscount && (
                         <span className="glamping-price-original">{formatCOP(BASE_WEEKEND)}</span>
                       )}
-                      <span className={`glamping-card-price${!todayIsWeekend ? ' is-discounted' : ''}`}>
+                      <span className={`glamping-card-price${todayHasDiscount ? ' is-discounted' : ''}`}>
                         {formatCOP(displayPrice)}
                         <span className="glamping-price-unit"> / noche</span>
                       </span>
                       <span className="glamping-price-note">
-                        {todayIsWeekend ? 'Fin de semana' : 'Precio hoy (entre semana)'}
+                        {todayHasDiscount
+                          ? 'Precio hoy (entre semana)'
+                          : todayIsHoliday
+                            ? 'Temporada alta (24 dic – 6 ene)'
+                            : 'Fin de semana'}
                       </span>
                     </div>
                     <button
